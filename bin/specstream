@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""specstream: live web search, page to Markdown and public data lists from the terminal.
+
+    specstream search "latest PostgreSQL release"     fast web search, $1 per 1,000
+    specstream extract https://example.com/page       page text as Markdown, $0.80 per 1,000 pages
+    specstream lists "bank failures texas"            find a public data list, no key
+    specstream sample /data/bank-failures             its 10 newest rows as CSV, no key
+    specstream check                                  is the API up, no key
+
+The key is read from SPECSTREAM_API_KEY, else from ~/.config/specstream/api_key
+(Raycast runs scripts without your shell's environment, so the file is the easy place).
+Python 3.8+, standard library only.
+"""
+
+import csv
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = os.environ.get("SPECSTREAM_API_BASE", "https://api.specstream.ai").rstrip("/")
+KEY_FILE = os.path.expanduser("~/.config/specstream/api_key")
+NO_KEY = ("Set your SpecStream key: export SPECSTREAM_API_KEY=your_key, or save it in "
+          "~/.config/specstream/api_key. Create one under Agents & API at https://specstream.ai/workspace "
+          "(a new account gets $2 of credit, no card).")
+
+
+def api_key():
+    key = os.environ.get("SPECSTREAM_API_KEY", "").strip()
+    if not key and os.path.exists(KEY_FILE):
+        with open(KEY_FILE, encoding="utf-8") as handle:
+            key = handle.read().strip()
+    return key
+
+
+def call(method, path, params=None, body=None, key=None):
+    url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    headers = {"User-Agent": "specstream-cli/1.0", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=90) as answer:
+            return json.loads(answer.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        text = error.read().decode("utf-8", "replace")
+        if error.code in (401, 402) and not key:
+            sys.exit(NO_KEY)
+        try:
+            detail = json.loads(text)
+            message = (detail.get("error") or {}).get("message") if isinstance(detail.get("error"), dict) else detail.get("error")
+            message = message or detail.get("detail") or text[:300]
+        except ValueError:
+            message = text[:300]
+        sys.exit("SpecStream answered HTTP %d: %s" % (error.code, message))
+    except urllib.error.URLError as error:
+        sys.exit("Could not reach %s: %s" % (API, error.reason))
+
+
+def need_key():
+    key = api_key()
+    if not key:
+        sys.exit(NO_KEY)
+    return key
+
+
+def search(words, num=8):
+    data = call("GET", "/v1/web-search", {"q": words, "num": num, "speed": "fast"}, key=need_key()).get("data") or {}
+    answer = data.get("answer") or {}
+    if answer.get("value"):
+        print("Answer: %s\n  from %s\n" % (answer["value"], answer.get("page") or ""))
+    for n, source in enumerate(data.get("sources") or [], 1):
+        when = source.get("published") or ""
+        print("%d. %s%s" % (n, source.get("title") or source.get("url") or "", "  (%s)" % when[:10] if when else ""))
+        print("   " + (source.get("url") or ""))
+        if source.get("snippet"):
+            print("   " + " ".join(source["snippet"].split())[:240])
+    if not data.get("sources"):
+        print("No results.")
+
+
+def extract(urls):
+    data = call("POST", "/v1/extract", body={"urls": urls[:20], "format": "markdown"}, key=need_key()).get("data") or {}
+    for page in data.get("results") or []:
+        if len(urls) > 1:
+            print("\n<!-- %s -->" % (page.get("url") or ""))
+        if page.get("status") != "ok":
+            print("Could not read %s: %s" % (page.get("url"), page.get("reason") or page.get("status")))
+            continue
+        if page.get("title"):
+            print("# " + page["title"] + "\n")
+        print(page.get("text") or "")
+
+
+def lists(words, limit=10):
+    found = call("GET", "/v1/data/lists/search", {"q": words, "limit": limit}).get("lists") or []
+    for item in found:
+        print("%10s rows  $%9.2f  %s  %s" % ("{:,}".format(item.get("rows") or 0), item.get("price_usd") or 0,
+                                           item.get("page"), item.get("title")))
+    if not found:
+        print("No list matches. Browse https://specstream.ai/data")
+
+
+def sample(page):
+    reply = call("GET", "/v1/data/lists/sample", {"page": page})
+    columns = reply.get("columns") or []
+    writer = csv.writer(sys.stdout, quoting=csv.QUOTE_ALL)
+    writer.writerow(columns)
+    for row in reply.get("rows") or []:
+        writer.writerow(["" if row.get(c) is None else str(row.get(c)) for c in columns])
+
+
+def check():
+    dialects = (call("GET", "/v1/search-dialects").get("data") or {}).get("dialects") or []
+    names = sorted({d.get("name") for d in dialects if d.get("name")})
+    print("API reachable: %d drop-in APIs on %d routes at %s" % (len(names), len(dialects), API))
+    print("Key: %s" % ("found" if api_key() else "not set (search and extract need one; lists and sample do not)"))
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    command, rest = argv[1], argv[2:]
+    if command == "search" and rest:
+        search(" ".join(rest))
+    elif command == "extract" and rest:
+        extract(rest)
+    elif command == "lists":
+        lists(" ".join(rest) or "public companies SEC")
+    elif command == "sample" and rest:
+        sample(rest[0] if rest[0].startswith("/data/") else "/data/" + rest[0].strip("/"))
+    elif command == "check":
+        check()
+    else:
+        sys.exit("Unknown command. Run: specstream --help")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
